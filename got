@@ -1,12 +1,26 @@
 #!/bin/sh
-# got — quick view/search helper behind the `get` shell function.
+# got — quick view/search/watch helper behind the `get` shell function.
 #
 # Usage (normally reached via `get`; `get` may cd first for a leading
 # directory or "-" argument):
 #
 #   got                              ls -al the current directory
-#   got @                            same as above
-#   got @name [more...]              open <name> (and more) in $EDITOR
+#   got +<name> [more...]            watch <name> live via blitch view
+#                                    (the colour-coded inotify pager);
+#                                    without blitch — or for a folder
+#                                    or extra args — degrade to the
+#                                    editor action below
+#   got @<name> [more...]            open <name> (and more) in $EDITOR;
+#                                    if <name> is not a local file,
+#                                    resolve it on $PATH (following
+#                                    symlinks to the real file);
+#                                    non-interactive: print the
+#                                    resolved path(s) instead
+#   got @                            ls -al the current directory, then
+#                                    find extra names beneath it
+#   got -<name> [more...]            force each -prefixed argument to be
+#                                    VIEWED on stdout (any position,
+#                                    before "--"; wins over +, @, grep)
 #   got <dir> [names...]             ls the dir, then find each name beneath it
 #   got <file...>                    cat/bat the files (when every arg is a path)
 #                                    symlinks print only their real path
@@ -31,7 +45,7 @@ else
     BAT_BIN=""
 fi
 
-usage() { sed -n '2,18p' "$0"; }
+usage() { sed -n '2,31p' "$0"; }
 
 # Is the IDX-th argument (value $2) of "$@" a query (rather than a
 # file/dir target)?  With an explicit "--" split: the pre-"--" side.
@@ -121,13 +135,111 @@ main() {
         --) ;;
         -h|--help)  usage
                     return 0 ;;
-        -*)         usage
+        -)          usage
                     return 0 ;;
     esac
 
-    # 1. "@" family.
-    #    "@" alone   → show the (current) directory, find extra names
-    #    "@<name>"   → open <name> (plus any more args) in $EDITOR
+    # 0. Forced-view arguments: every "-<name>" (any position, before
+    #    "--") is pulled out and DISPLAYED to stdout — the per-argument
+    #    override that wins over edit (+), watch (@) and the query
+    #    classification.  Bare "-" and "-h|--help" are excluded here
+    #    (handled above / left to the normal flow); "-n" is the
+    #    filename-search flag, consumed by the loop above.  Filenames
+    #    are joined with newlines here: a filename containing a
+    #    newline itself is not representable (accepted limitation).
+    forced_nl=""
+    rest_nl=""
+    seen_dd=0
+    for a in "$@"; do
+        case $a in
+            --)
+                seen_dd=1
+                ;;
+            -[!n]*)
+                if [ $seen_dd -eq 0 ] && [ "$a" != "-h" ] \
+                    && [ "$a" != "--help" ]; then
+                    forced_nl="$forced_nl${a#-}
+"
+                    continue
+                fi
+                ;;
+        esac
+        rest_nl="$rest_nl$a
+"
+    done
+    if [ -n "$forced_nl" ]; then
+        rc=0
+        oifs=$IFS
+        IFS='
+'
+        set -- $forced_nl
+        for f in "$@"; do
+            if [ -e "$f" ] || [ -L "$f" ]; then
+                r=$f
+            elif p=$(command -v -- "$f" 2>/dev/null); then
+                r=$(readlink -f -- "$p" || printf '%s' "$p")
+            else
+                echo "got: not a file or command: $f" >&2
+                rc=1
+                continue
+            fi
+            display_targets "$r" || rc=1
+        done
+        # Rebuild the remaining arguments for the normal dispatch.
+        set -- ${rest_nl:-}
+        IFS=$oifs
+        if [ $# -eq 0 ]; then
+            return $rc
+        fi
+    fi
+
+    # 1. The "+" family: watch.
+    #    "+<name>" → live pager view of <name> via blitch (its inotify
+    #    colour-coded temporal diffing); got execs into blitch and is
+    #    gone — NO polling happens in got at all.  Without blitch on
+    #    PATH — or for a folder target, or when extra arguments are
+    #    present (blitch views a single FILE) — degrade to exactly the
+    #    editor action below.
+    case $1 in
+        +)
+            usage
+            return 1
+            ;;
+        +*)
+            name=${1#+}
+            shift
+            if [ ! -e "$name" ]; then
+                if p=$(command -v -- "$name" 2>/dev/null); then
+                    name=$(readlink -f -- "$p" || printf '%s' "$p")
+                else
+                    echo "got: not a file or command: $name" >&2
+                    return 1
+                fi
+            fi
+            # A relative target that looks like an option (a file
+            # literally named "-x") must not be parsed as one.
+            case $name in
+                -*) name=./$name ;;
+            esac
+            if [ $# -eq 0 ] && command -v blitch >/dev/null 2>&1 \
+                && [ -f "$name" ]; then
+                exec blitch view -- "$name"
+            fi
+            # Degrade: the editor action.
+            if [ ! -t 0 ] || [ ! -t 1 ]; then
+                rc=0
+                for f in "$name" "$@"; do
+                    readlink -f -- "$f" || { echo "got: cannot resolve: $f" >&2; rc=1; }
+                done
+                return $rc
+            fi
+            exec "$EDITOR_BIN" "$name" "$@"
+            ;;
+    esac
+
+    # 2. The "@" family: edit (its original role).
+    #    "@"        → list the current directory, find extra names
+    #    "@<name>"  → open <name> (plus any more args) in $EDITOR
     case $1 in
         @)
             shift
