@@ -147,6 +147,17 @@ main() {
                     return 1
                 fi
             fi
+            # Non-interactive invocation (e.g. `cat "$(get @x)"`): do
+            # NOT hijack the terminal with $EDITOR — print the resolved
+            # canonical path(s) instead, so the caller's own cat/less
+            # shows the contents.  Interactive = stdin AND stdout ttys.
+            if [ ! -t 0 ] || [ ! -t 1 ]; then
+                rc=0
+                for f in "$name" "$@"; do
+                    readlink -f -- "$f" || { echo "got: cannot resolve: $f" >&2; rc=1; }
+                done
+                return $rc
+            fi
             exec "$EDITOR_BIN" "$name" "$@"
             ;;
     esac
