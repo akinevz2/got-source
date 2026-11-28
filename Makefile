@@ -119,12 +119,26 @@ check:
 		&& echo "got-source: get() sources"
 	@tmp=$$(mktemp -d); \
 	printf 'got-smoke\n' > "$$tmp/f"; \
+	mkdir -p "$$tmp/sub"; \
+	printf 'deep-needle\n' > "$$tmp/sub/named-file"; \
 	"$(BINDIR)/got" "+$$tmp/f" </dev/null | grep -qx 'got-smoke' \
 		&& echo "got-source: + watches via blitch (non-tty dump)"; \
 	"$(BINDIR)/got" "@$$tmp/f" </dev/null | grep -qx "$$tmp/f" \
 		&& echo "got-source: @ prints the resolved path"; \
 	"$(BINDIR)/got" "-$$tmp/f" </dev/null | grep -qx 'got-smoke' \
 		&& echo "got-source: - forces the view"; \
+	"$(BINDIR)/got" named-file "$$tmp" </dev/null | grep -q "named-file" \
+		&& echo "got-source: dir+query locates by filename first"; \
+	"$(BINDIR)/got" deep-needle "$$tmp" </dev/null | grep -q "deep-needle" \
+		&& echo "got-source: no-name-match falls back to content grep"; \
+	"$(BINDIR)/got" :deep-needle "$$tmp" </dev/null | grep -q "deep-needle" \
+		&& echo "got-source: ':text' greps the whole haystack"; \
+	out=$$("$(BINDIR)/got" named-file:deep-needle "$$tmp" </dev/null); \
+	printf '%s' "$$out" | grep -q "named-file:1:deep-needle" \
+		&& echo "got-source: 'name:text' greps within located files only"; \
+	out=$$("$(BINDIR)/got" named-file: "$$tmp" </dev/null); \
+	printf '%s' "$$out" | grep -q "named-file$$" \
+		&& echo "got-source: 'name:' locates by filename only"; \
 	rm -rf "$$tmp"
 	@if [ -f "$(SHAREDIR)/hook.sh" ]; then \
 		sh -c '. "$(SHAREDIR)/hook.sh" && type get >/dev/null' \

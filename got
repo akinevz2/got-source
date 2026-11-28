@@ -5,37 +5,65 @@
 # directory or "-" argument):
 #
 #   got                              ls -al the current directory
-#   got +<name> [more...]            watch <name> live via blitch view
-#                                    (the colour-coded inotify pager);
-#                                    without blitch — or for a folder
-#                                    or extra args — degrade to the
-#                                    editor action below
-#   got @<name> [more...]            open <name> (and more) in $EDITOR;
-#                                    if <name> is not a local file,
-#                                    resolve it on $PATH (following
-#                                    symlinks to the real file);
-#                                    non-interactive: print the
-#                                    resolved path(s) instead
+#   got +<name> [more...]            WATCH <name> through the watch
+#                                    chain: blitch view (the inotify
+#                                    colour pager) → $PAGER → cat;
+#                                    a folder or extra args degrade
+#                                    to the display action
+#   got @<name> [more...]            EDIT <name> (and more) through
+#                                    the edit chain: $VISUAL →
+#                                    $EDITOR → cat; if <name> is not
+#                                    a local file, resolve it on
+#                                    $PATH (following symlinks to
+#                                    the real file); non-interactive:
+#                                    print the resolved path(s)
 #   got @                            ls -al the current directory, then
 #                                    find extra names beneath it
 #   got -<name> [more...]            force each -prefixed argument to be
-#                                    VIEWED on stdout (any position,
-#                                    before "--"; wins over +, @, grep)
-#   got <dir> [names...]             ls the dir, then find each name beneath it
-#   got <file...>                    cat/bat the files (when every arg is a path)
+#                                    VIEWED on stdout via bat/cat
+#                                    (any position, before "--"; wins
+#                                    over +, @, and the search) — never
+#                                    a chain
+#   got <file...>                    DISPLAY the files through the
+#                                    display chain: $EDITOR → cat;
 #                                    symlinks print only their real path
-#   got <queries...> <file|dir>      grep each query (with file+line numbers)
-#                                    in a file; for a folder, find matching
-#                                    filenames under it and fzf-pick one
+#   got <filename>:<filecontent> <haystack>   the unified search: files
+#                                    named <filename> under <haystack>,
+#                                    grepped for <filecontent>.  Omit a
+#                                    part to widen: `:text` greps the
+#                                    whole haystack, `name:` locates by
+#                                    filename only; a bare query (no
+#                                    colon) stages names first,
+#                                    contents second; a token with a
+#                                    non-leading "::" stays a literal
+#                                    query, so `std::vector` greps
+#                                    verbatim
+#   got <queries...> <file|dir>      same grammar — file targets always
+#                                    grep the content part
 #   got <queries...> -- <file|dir>...   same, with "--" making the
 #                                    queries/targets split explicit
 #
 # Split rule without "--": an argument that exists as a file/dir is a
 # target, everything else is a query.  With "--": queries come before,
 # targets after.  If there are no queries at all, targets are displayed
-# (cat/bat, dirs are ls'ed); if there are queries, targets are searched.
+# (the display chain, dirs are ls'ed); if there are queries, targets
+# are searched.  Interactive content-grep output longer than
+# GOT_PAGE_LINES lines (default 40) pages through $PAGER; scripts get
+# the full raw output.
+#
+# Fail-fast chains (configurable via GOT_EDIT / GOT_WATCH /
+# GOT_DISPLAY): each is a whitespace-separated candidate list, tried
+# in order.  A candidate whose binary does not resolve on $PATH is
+# skipped; interactively, a resolved candidate that exits non-zero on
+# an existing file ("errors out on open") falls through to the next
+# candidate; NON-INTERACTIVE callers (scripting environments) bypass
+# the chain entirely and get the terminal fallback — the chain's LAST
+# entry — directly.
 
-EDITOR_BIN="${EDITOR:-vi}"
+# The chains: GOT_EDIT / GOT_WATCH / GOT_DISPLAY override the defaults.
+EDIT_CHAIN=${GOT_EDIT:-${VISUAL:+$VISUAL }${EDITOR:+$EDITOR }cat}
+WATCH_CHAIN=${GOT_WATCH:-blitch${PAGER:+ $PAGER} cat}
+DISPLAY_CHAIN=${GOT_DISPLAY:-${EDITOR:+$EDITOR }cat}
 
 if command -v bat >/dev/null 2>&1; then
     BAT_BIN=bat
@@ -45,7 +73,52 @@ else
     BAT_BIN=""
 fi
 
-usage() { sed -n '2,31p' "$0"; }
+usage() { sed -n '2,44p' "$0"; }
+
+interactive() { [ -t 0 ] && [ -t 1 ]; }
+
+# run_chain <launcher> <chain> [file...]: dispatch through a fail-fast
+# candidate chain (see the header).  <launcher> receives the candidate
+# command followed by the file arguments.  Non-interactive callers get
+# the LAST chain entry (the terminal fallback) directly.
+run_chain() {
+    launcher=$1
+    chain=$2
+    shift 2
+    if ! interactive; then
+        for fallback in $chain; do :; done
+        "$launcher" "$fallback" "$@"
+        return
+    fi
+    rc=127
+    for cand in $chain; do
+        command -v -- "$cand" >/dev/null 2>&1 || continue
+        "$launcher" "$cand" "$@"
+        rc=$?
+        if [ $rc -eq 0 ]; then
+            return 0
+        fi
+        # Fall through to the next candidate ONLY for an open-error
+        # on an existing file; with no file there is nothing the next
+        # candidate could do better.
+        [ -e "$1" ] || return $rc
+    done
+    return $rc
+}
+
+# Launchers.  The plain candidate takes the files as-is; blitch needs
+# its "view --" subcommand.
+launch_plain() {
+    "$@"
+}
+launch_watch() {
+    if [ "$1" = blitch ]; then
+        shift
+        blitch view -- "$@"
+    else
+        "$@"
+    fi
+}
 
 # Is the IDX-th argument (value $2) of "$@" a query (rather than a
 # file/dir target)?  With an explicit "--" split: the pre-"--" side.
@@ -68,8 +141,11 @@ show_file() {
     fi
 }
 
-# Display every target: dirs are ls'ed, files cat/bat'ed, symlinks
-# printed as their readlink (never followed to the contents).
+# Display every target: dirs are ls'ed, symlinks printed as their
+# readlink (never followed to the contents), files through the viewer
+# selected by $view_mode: "chain" runs the display chain (the bare
+# no-query branch); anything else is the forced-stdout view (bat/cat,
+# the "-" prefix).
 display_targets() {
     rc=0
     for t in "$@"; do
@@ -83,7 +159,11 @@ display_targets() {
         elif [ -d "$t" ]; then
             ls -al -- "$t"
         elif [ -f "$t" ]; then
-            show_file "$t"
+            if [ "${view_mode:-}" = chain ]; then
+                run_chain launch_plain "$DISPLAY_CHAIN" "$t" || rc=1
+            else
+                show_file "$t"
+            fi
         else
             echo "got: not a file or directory: $t" >&2
             rc=1
@@ -107,12 +187,82 @@ dir_mode() {
     done
 }
 
-# Grep one query ($q, from the caller's loops) in one target ($t).
+# Split a search token into the caller's q_name / q_text / q_mode —
+# the unified "<filename>:<filecontent>" grammar.  A LEADING colon
+# makes the whole rest the content pattern (so content containing
+# colons is written with one: `:std::vector`); a token with a
+# non-leading "::" stays a LITERAL query (so `std::vector` greps
+# verbatim); otherwise the FIRST colon splits name from content —
+# empty content = filenames-only, empty name cannot occur here.  No
+# colon at all: auto staging (names first, contents second).
+split_query() {
+    q_name=""
+    q_text=""
+    q_mode=auto
+    case $1 in
+        :*)
+            q_text=${1#:}
+            q_mode=contents
+            ;;
+        *::*)
+            q_name=$1
+            ;;
+        *:*)
+            q_name=${1%%:*}
+            q_text=${1#*:}
+            if [ -n "$q_text" ]; then
+                q_mode=both
+            else
+                q_mode=names
+            fi
+            ;;
+        *)
+            q_name=$1
+            ;;
+    esac
+}
+
+# Grep one query ($q, from the caller's loops) in one target ($t),
+# with the interactive flood paging: the output is buffered, and an
+# interactive run longer than GOT_PAGE_LINES lines (default 40) pages
+# through $PAGER (less as the fallback).  Scripts always get the full
+# raw output — never truncated, never paged.
 _grep_one() {
+    tmp=$(mktemp "${TMPDIR:-/tmp}/got.XXXXXX") || return 1
     if [ -d "$t" ]; then
-        grep -rnH -e "$q" -- "$t"
+        grep -rnH -e "$q" -- "$t" > "$tmp"
     else
-        grep -nH -e "$q" -- "$t"
+        grep -nH -e "$q" -- "$t" > "$tmp"
+    fi
+    emit_tmp "$tmp"
+}
+
+# Emit the content of the temp file $1 with the interactive flood
+# paging (see _grep_one) and remove the file.
+emit_tmp() {
+    pager=${PAGER:-less}
+    if [ "$(wc -l < "$1")" -gt "${GOT_PAGE_LINES:-40}" ] \
+        && interactive \
+        && command -v -- "${pager%% *}" >/dev/null 2>&1
+    then
+        cat "$1" | $pager
+    else
+        cat "$1"
+    fi
+    rm -f "$1"
+}
+
+# The filename-match stage for the directory target $t and the query
+# $q (matches pre-computed into $finds by the caller): the mode banner
+# goes to stderr, the matches to stdout — interactively, fzf picks one
+# and it opens through the edit chain.
+show_name_matches() {
+    printf 'got: filenames matching %s under %s\n' "$q" "$t" >&2
+    if interactive && command -v fzf >/dev/null 2>&1; then
+        pick=$(printf '%s\n' "$finds" | fzf --prompt='got> ')
+        [ -n "$pick" ] && run_chain launch_plain "$EDIT_CHAIN" "$pick"
+    else
+        printf '%s\n' "$finds"
     fi
 }
 
@@ -122,15 +272,6 @@ main() {
         return
     fi
 
-    # Optional leading flags: "-n" switches folder targets from
-    # content grep to filename search + fzf picking.
-    names=0
-    while [ "$1" = "-n" ]; do
-        names=1
-        shift
-        [ $# -eq 0 ] && { usage; return 1; }
-    done
-
     case $1 in
         --) ;;
         -h|--help)  usage
@@ -139,14 +280,18 @@ main() {
                     return 0 ;;
     esac
 
-    # 0. Forced-view arguments: every "-<name>" (any position, before
-    #    "--") is pulled out and DISPLAYED to stdout — the per-argument
-    #    override that wins over edit (+), watch (@) and the query
-    #    classification.  Bare "-" and "-h|--help" are excluded here
-    #    (handled above / left to the normal flow); "-n" is the
-    #    filename-search flag, consumed by the loop above.  Filenames
+    # 0. Forced-view arguments and search-mode flags: every "-<name>"
+    #    (any position, before "--") is pulled out and DISPLAYED to
+    #    stdout — the per-argument override that wins over edit (+),
+    #    watch (@) and the query classification; "-n" and "-c" force
+    #    the directory-search mode (filenames / contents) in any
+    #    position before "--".  Bare "-" and "-h|--help" are excluded
+    #    here (handled above / left to the normal flow).  Filenames
     #    are joined with newlines here: a filename containing a
     #    newline itself is not representable (accepted limitation).
+    #    The old "-n"/"-c" switches are REMOVED: "-n" now lands here
+    #    as a forced-view of a file named "n" and fails loudly, with
+    #    the new grammar as the hint.
     forced_nl=""
     rest_nl=""
     seen_dd=0
@@ -155,9 +300,9 @@ main() {
             --)
                 seen_dd=1
                 ;;
-            -[!n]*)
-                if [ $seen_dd -eq 0 ] && [ "$a" != "-h" ] \
-                    && [ "$a" != "--help" ]; then
+            -*)
+                if [ $seen_dd -eq 0 ] && [ ${#a} -ge 2 ] \
+                    && [ "$a" != "-h" ] && [ "$a" != "--help" ]; then
                     forced_nl="$forced_nl${a#-}
 "
                     continue
@@ -167,8 +312,8 @@ main() {
         rest_nl="$rest_nl$a
 "
     done
+    rc=0
     if [ -n "$forced_nl" ]; then
-        rc=0
         oifs=$IFS
         IFS='
 '
@@ -179,27 +324,38 @@ main() {
             elif p=$(command -v -- "$f" 2>/dev/null); then
                 r=$(readlink -f -- "$p" || printf '%s' "$p")
             else
-                echo "got: not a file or command: $f" >&2
+                case $f in
+                    n|c) echo "got: -${f} is gone — write '<filename>:' for a filename search, ':<text>' for a content search" >&2 ;;
+                    *)   echo "got: not a file or command: $f" >&2 ;;
+                esac
                 rc=1
                 continue
             fi
             display_targets "$r" || rc=1
         done
-        # Rebuild the remaining arguments for the normal dispatch.
-        set -- ${rest_nl:-}
-        IFS=$oifs
-        if [ $# -eq 0 ]; then
+    fi
+    # Rebuild the remaining arguments for the normal dispatch (forced
+    # names stripped), always.
+    oifs=$IFS
+    IFS='
+'
+    set -- ${rest_nl:-}
+    IFS=$oifs
+    if [ $# -eq 0 ]; then
+        if [ -n "$forced_nl" ]; then
             return $rc
         fi
+        usage
+        return 1
     fi
 
     # 1. The "+" family: watch.
-    #    "+<name>" → live pager view of <name> via blitch (its inotify
-    #    colour-coded temporal diffing); got execs into blitch and is
-    #    gone — NO polling happens in got at all.  Without blitch on
-    #    PATH — or for a folder target, or when extra arguments are
-    #    present (blitch views a single FILE) — degrade to exactly the
-    #    editor action below.
+    #    "+<name>" → live pager view of <name> through the WATCH chain
+    #    (blitch's inotify colour-coded temporal diffing → $PAGER →
+    #    cat); got is gone into the winner — NO polling happens in got
+    #    at all.  For a folder target, or when extra arguments are
+    #    present (the watch candidates view a single FILE), degrade to
+    #    the DISPLAY chain.
     case $1 in
         +)
             usage
@@ -221,11 +377,11 @@ main() {
             case $name in
                 -*) name=./$name ;;
             esac
-            if [ $# -eq 0 ] && command -v blitch >/dev/null 2>&1 \
-                && [ -f "$name" ]; then
-                exec blitch view -- "$name"
+            if [ $# -eq 0 ] && [ -f "$name" ]; then
+                run_chain launch_watch "$WATCH_CHAIN" "$name"
+                return
             fi
-            # Degrade: the editor action.
+            # Degrade: the display action.
             if [ ! -t 0 ] || [ ! -t 1 ]; then
                 rc=0
                 for f in "$name" "$@"; do
@@ -233,7 +389,9 @@ main() {
                 done
                 return $rc
             fi
-            exec "$EDITOR_BIN" "$name" "$@"
+            view_mode=chain
+            display_targets "$name" "$@"
+            return
             ;;
     esac
 
@@ -260,33 +418,32 @@ main() {
                 fi
             fi
             # Non-interactive invocation (e.g. `cat "$(get @x)"`): do
-            # NOT hijack the terminal with $EDITOR — print the resolved
-            # canonical path(s) instead, so the caller's own cat/less
-            # shows the contents.  Interactive = stdin AND stdout ttys.
-            if [ ! -t 0 ] || [ ! -t 1 ]; then
+            # NOT hijack the terminal with the edit chain — print the
+            # resolved canonical path(s) instead, so the caller's own
+            # cat/less shows the contents.  Interactive = stdin AND
+            # stdout ttys.
+            if ! interactive; then
                 rc=0
                 for f in "$name" "$@"; do
                     readlink -f -- "$f" || { echo "got: cannot resolve: $f" >&2; rc=1; }
                 done
                 return $rc
             fi
-            exec "$EDITOR_BIN" "$name" "$@"
+            run_chain launch_plain "$EDIT_CHAIN" "$name" "$@"
+            return
             ;;
     esac
 
-    # 2. First argument resolves to a directory: show it and find the
-    #    remaining arguments as filenames beneath it.  A symlink is
-    #    never followed: its readlink is printed instead.
+    # 2. First argument is a symlink: print ONLY the canonical real
+    #    path, so that `get $(get <link>)` shows the target's
+    #    contents.  A directory first argument is NOT hijacked into a
+    #    positional special case any more: every dir target — first
+    #    argument or not — flows through the staged search in section
+    #    5, so `got <dir> <name>` and `got <name> <dir>` behave
+    #    IDENTICALLY (the old order-dependent ls+find vs recursive
+    #    content-grep split was the orientation trap).
     if [ -L "$1" ]; then
-        # Print ONLY the canonical real path, so that
-        # `get $(get <link>)` shows the target's contents.
         readlink -f -- "$1" || readlink -- "$1"
-        return
-    fi
-    if [ -d "$1" ]; then
-        dir=$1
-        shift
-        dir_mode "$dir" "$@"
         return
     fi
 
@@ -301,7 +458,6 @@ main() {
     done
 
     n_targets=0
-    n_dirs=0
     n_queries=0
     i=0
     for a in "$@"; do
@@ -313,7 +469,6 @@ main() {
             n_queries=$((n_queries + 1))
         else
             n_targets=$((n_targets + 1))
-            [ -d "$a" ] && n_dirs=$((n_dirs + 1))
         fi
     done
 
@@ -324,7 +479,9 @@ main() {
     fi
 
     if [ $n_queries -eq 0 ]; then
-        # No queries: the arguments are files/dirs to display.
+        # No queries: the arguments are files/dirs to display — the
+        # DISPLAY chain (dirs are ls'ed).
+        view_mode=chain
         display_targets "$@"
         return
     fi
@@ -350,41 +507,18 @@ main() {
         return 1
     fi
 
-    if [ $n_dirs -eq $n_targets ] && [ "${names:-0}" -eq 1 ]; then
-        # Folder targets with queries, "-n" requested: find matching
-        # filenames under each folder and pick one via fzf.
-        picks=""
-        i=0
-        for a in "$@"; do
-            i=$((i + 1))
-            case $a in
-                --) continue ;;
-            esac
-            is_query "$i" "$a" && continue
-            d=$a
-            [ -d "$d" ] || continue
-            j=0
-            for b in "$@"; do
-                j=$((j + 1))
-                case $b in
-                    --) continue ;;
-                esac
-                is_query "$j" "$b" || continue
-                finds=$(find "$d" -name "$b")
-                [ -n "$finds" ] && picks="$picks$finds
-"
-            done
-        done
-        if command -v fzf >/dev/null 2>&1 && [ -n "$picks" ]; then
-            pick=$(printf '%s' "$picks" | fzf --prompt='got> ')
-            [ -n "$pick" ] && exec "$EDITOR_BIN" "$pick"
-        else
-            printf '%s\n' "$picks"
-        fi
-        return
-    fi
-
-    # 5. Grep: every target against every query, with line numbers.
+    # 5. Search: every target against every query, through the unified
+    #    "<filename>:<filecontent>" grammar (see split_query).  A dir
+    #    target dispatches per query mode:
+    #      names    ("name:")   locate by filename, banner'd, fzf-picked
+    #                           when interactive; no match says so
+    #      both     ("name:text") locate by filename and grep WITHIN the
+    #                           located files only
+    #      contents (":text")   grep the whole target
+    #      auto     ("text")    names first, contents second — so
+    #                           `got src release` locates the file
+    #                           instead of flooding stdout
+    #    File targets always grep the content part (the meaningful one).
     i=0
     for a in "$@"; do
         i=$((i + 1))
@@ -401,8 +535,58 @@ main() {
                 --) continue ;;
             esac
             is_query "$j" "$b" || continue
-            q=$b
-            _grep_one
+            split_query "$b"
+            if [ ! -d "$t" ]; then
+                # File target: always a content grep of the
+                # meaningful part.
+                q=${q_text:-$q_name}
+                _grep_one
+                continue
+            fi
+            case $q_mode in
+                names)
+                    finds=$(find "$t" -name "$q_name")
+                    if [ -n "$finds" ]; then
+                        q=$q_name
+                        show_name_matches
+                    else
+                        echo "got: no filenames matching $q_name under $t" >&2
+                    fi
+                    continue
+                    ;;
+                both)
+                    finds=$(find "$t" -type f -name "$q_name")
+                    if [ -z "$finds" ]; then
+                        echo "got: no files named $q_name under $t" >&2
+                        continue
+                    fi
+                    printf "got: '%s' in files named '%s' under %s\n" \
+                        "$q_text" "$q_name" "$t" >&2
+                    tmp=$(mktemp "${TMPDIR:-/tmp}/got.XXXXXX") || continue
+                    printf '%s\n' "$finds" | tr '\n' '\0' \
+                        | xargs -0 -r grep -nH -e "$q_text" -- > "$tmp"
+                    emit_tmp "$tmp"
+                    continue
+                    ;;
+                contents)
+                    q=$q_text
+                    printf 'got: contents matching %s in %s\n' "$q" "$t" >&2
+                    _grep_one
+                    continue
+                    ;;
+                *)
+                    # Auto: filenames first, contents second.
+                    finds=$(find "$t" -name "$q_name")
+                    if [ -n "$finds" ]; then
+                        q=$q_name
+                        show_name_matches
+                        continue
+                    fi
+                    q=$q_name
+                    printf 'got: contents matching %s in %s\n' "$q" "$t" >&2
+                    _grep_one
+                    ;;
+            esac
         done
     done
 }
