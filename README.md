@@ -199,3 +199,7 @@ from old installs; `make check` smoke-tests the tree.
 nearly unsearchable on its own. Search for "got-source" or the repo
 URL; if the collision ever bites on your box, the script is standalone
 — rename the installed file freely.
+
+## Comment from author
+
+Sorry for the binary-mode documentation. Tool produced via GLM-5.3-Flash
