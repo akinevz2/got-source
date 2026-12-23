@@ -19,6 +19,10 @@
 #                                    print the resolved path(s)
 #   got @                            ls -al the current directory, then
 #                                    find extra names beneath it
+#   got . <name> [more...]           LOCATE extra names under the (already
+#                                    entered) directory: ls + find, never
+#                                    opens; use @<name> among the args
+#                                    to open one explicitly
 #   got -<name> [more...]            force each -prefixed argument to be
 #                                    VIEWED on stdout via bat/cat
 #                                    (any position, before "--"; wins
@@ -38,6 +42,13 @@
 #                                    non-leading "::" stays a literal
 #                                    query, so `std::vector` greps
 #                                    verbatim
+#   GOT_PICK=1 got <queries> -- <dir>   REPORT mode (set by the get()
+#                                    wrapper's dir+names flow): the
+#                                    names search fzf-picks a match
+#                                    and PRINTS its path instead of
+#                                    opening it — the caller cds to
+#                                    the containing folder, lists it
+#                                    and stdout-prints the pick
 #   got <queries...> <file|dir>      same grammar — file targets always
 #                                    grep the content part
 #   got <queries...> -- <file|dir>...   same, with "--" making the
@@ -73,7 +84,7 @@ else
     BAT_BIN=""
 fi
 
-usage() { sed -n '2,44p' "$0"; }
+usage() { sed -n '2,74p' "$0"; }
 
 interactive() { [ -t 0 ] && [ -t 1 ]; }
 
@@ -173,7 +184,10 @@ display_targets() {
 }
 
 # Dir-first mode: list the directory, then locate each remaining
-# argument by basename under it.
+# argument by basename under it.  An "@"-prefixed name is NOT
+# searched: it is opened right away (relative to the listed
+# directory, which is always the current one here) through the edit
+# chain — the explicit-open form `get . @<name>` / `got @ @<name>`.
 dir_mode() {
     d=$1
     shift
@@ -181,6 +195,15 @@ dir_mode() {
     for name in "$@"; do
         case $name in
             --) continue ;;
+            @*)
+                n=${name#@}
+                if [ -e "$n" ]; then
+                    run_chain launch_plain "$EDIT_CHAIN" "$n"
+                else
+                    echo "got: not a file or directory: $n" >&2
+                fi
+                continue
+                ;;
         esac
         echo
         find "$d" -name "$name"
@@ -252,11 +275,30 @@ emit_tmp() {
     rm -f "$1"
 }
 
+# True for the GOT_PICK report mode's interactive conditions (same
+# test the incremental branch of show_name_matches applies).
+pick_mode() {
+    [ -n "${GOT_PICK:-}" ] && [ -t 0 ] && command -v fzf >/dev/null 2>&1
+}
+
 # The filename-match stage for the directory target $t and the query
-# $q (matches pre-computed into $finds by the caller): the mode banner
-# goes to stderr, the matches to stdout — interactively, fzf picks one
-# and it opens through the edit chain.
+# $q (matches pre-computed into $finds by the caller).  GOT_PICK=1
+# (set by the get() wrapper) is the REPORT mode: fzf IS the search —
+# every TEXT file under the dir is fed in as the candidate list
+# (binaries excluded via grep -I), fzf live-filters incrementally
+# seeded with the query, and the picked PATH is printed to stdout for
+# the caller to cd to; nothing is opened here.  Without GOT_PICK,
+# interactively, fzf picks among the pre-computed $finds and it opens
+# through the edit chain.
 show_name_matches() {
+    if pick_mode; then
+        printf 'got: incremental pick over the text files under %s (seeded: %s)\n' \
+            "$t" "$q" >&2
+        cand=$(grep -rIl -e '' --exclude-dir=.git -- "$t" 2>/dev/null)
+        pick=$(printf '%s\n' "$cand" | fzf --prompt='got> ' --query="$q")
+        [ -n "$pick" ] && printf '%s\n' "$pick"
+        return
+    fi
     printf 'got: filenames matching %s under %s\n' "$q" "$t" >&2
     if interactive && command -v fzf >/dev/null 2>&1; then
         pick=$(printf '%s\n' "$finds" | fzf --prompt='got> ')
@@ -407,6 +449,16 @@ main() {
         @*)
             name=${1#@}
             shift
+            # Mixed-bag EDIT bundle (GOT_RAW_EDIT=1, set by the get()
+            # wrapper): skip the existence/PATH checks entirely —
+            # existing files and dirs pass to the editor naturally,
+            # nonexistent names go in raw (fresh files when the
+            # editor supports them).  ONE editor invocation carries
+            # the whole bundle.
+            if [ -n "${GOT_RAW_EDIT:-}" ]; then
+                run_chain launch_plain "$EDIT_CHAIN" "$name" "$@"
+                return
+            fi
             # Not a local file?  Resolve a $PATH command to its real
             # file (following symlinks) and open that in the editor.
             if [ ! -e "$name" ]; then
@@ -433,6 +485,28 @@ main() {
             return
             ;;
     esac
+
+    # 2b. The explicit "." re-entry: the get() wrapper cd's into a
+    #     leading directory argument and re-enters got with "." as the
+    #     first argument.  The remaining names are LOCATED under it
+    #     (ls + find) and NEVER opened — opening is delegated to the
+    #     explicit "@<name>" form.  Query-grammar tokens (":text",
+    #     "name:pattern") fall through to the normal staged search so
+    #     content-grepping an explicit "." keeps working.
+    if [ "$1" = . ] && [ $# -ge 2 ]; then
+        fall_through=0
+        for name in "$@"; do
+            case $name in
+                @*)            ;;
+                :*|*:*) fall_through=1 ;;
+            esac
+        done
+        if [ $fall_through -eq 0 ]; then
+            shift
+            dir_mode . "$@"
+            return
+        fi
+    fi
 
     # 2. First argument is a symlink: print ONLY the canonical real
     #    path, so that `get $(get <link>)` shows the target's
@@ -519,6 +593,45 @@ main() {
     #                           `got src release` locates the file
     #                           instead of flooding stdout
     #    File targets always grep the content part (the meaningful one).
+    # 5a. Pick-driven union search (GOT_PICK=1, set by the get()
+    #     wrapper's dir+names flow): every DIR target contributes its
+    #     text files to ONE incremental fzf search per query, seeded
+    #     with the query — fzf itself does the live searching, binary
+    #     files never reach the list.  Picked paths are printed for
+    #     the caller (cd + look-around + stdout preview).
+    if pick_mode; then
+        any_dir=0
+        dirs_list=""
+        i=0
+        for a in "$@"; do
+            i=$((i + 1))
+            case $a in --) continue ;; esac
+            is_query "$i" "$a" && continue
+            if [ -d "$a" ]; then
+                any_dir=1
+                dirs_list="$dirs_list $a"
+            fi
+        done
+        if [ $any_dir -eq 1 ]; then
+            j=0
+            for b in "$@"; do
+                j=$((j + 1))
+                case $b in --) continue ;; esac
+                is_query "$j" "$b" || continue
+                split_query "$b"
+                cand=""
+                for ad in $dirs_list; do
+                    cand="$cand$(grep -rIl -e '' --exclude-dir=.git -- "$ad" 2>/dev/null)
+"
+                done
+                printf 'got: incremental pick over the text files under %s (seeded: %s)\n' \
+                    "$dirs_list" "$q_name" >&2
+                pick=$(printf '%s' "$cand" | sort -u | fzf --prompt='got> ' --query="$q_name")
+                [ -n "$pick" ] && printf '%s\n' "$pick"
+            done
+            return
+        fi
+    fi
     i=0
     for a in "$@"; do
         i=$((i + 1))
@@ -546,7 +659,7 @@ main() {
             case $q_mode in
                 names)
                     finds=$(find "$t" -name "$q_name")
-                    if [ -n "$finds" ]; then
+                    if [ -n "$finds" ] || pick_mode; then
                         q=$q_name
                         show_name_matches
                     else
@@ -575,9 +688,11 @@ main() {
                     continue
                     ;;
                 *)
-                    # Auto: filenames first, contents second.
+                    # Auto: filenames first, contents second — except
+                    # in pick mode, where the incremental fzf search
+                    # replaces the content-grep fallback.
                     finds=$(find "$t" -name "$q_name")
-                    if [ -n "$finds" ]; then
+                    if [ -n "$finds" ] || pick_mode; then
                         q=$q_name
                         show_name_matches
                         continue
