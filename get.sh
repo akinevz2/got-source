@@ -31,7 +31,76 @@ get() {
         if [ "$1" = "-" ]; then
             cd - || return 1
             shift
-        elif [ -d "$1" ] || _get_prefixed "$@"; then
+        elif [ -f "$1" ]; then
+            # DEFINITELY a file (exists as a regular path in the cwd):
+            # every LATER argument is a string to search for inside it,
+            # line-numbered — got's `--`-split makes them queries even
+            # when a word happens to name an existing path.
+            f=$1
+            shift
+            got "$@" -- "$f"
+            return $?
+        elif [ $# -eq 1 ]; then
+            # one bare argument: a dir is entered and listed, anything
+            # else is got's raw display / PATH-resolve view
+            if [ -d "$1" ]; then
+                cd -- "$1" || return 1
+                got
+                return $?
+            fi
+            got "$@"
+            return $?
+        elif [ -d "$1" ]; then
+            # DIR-FIRST: the quick locate — the remaining names go
+            # through one seeded incremental fzf each; the pick cds
+            # into the containing folder
+            _get_mixed "$@"
+            return $?
+        elif _get_prefixed "$@"; then
+            # action prefixes anywhere: the mixed-bag bundle
+            _get_mixed "$@"
+            return $?
+        else
+            # NAME-FIRST (the first argument is not a local path):
+            # every later DIRECTORY argument is an enumeration root —
+            # all fuzzy filename matches are printed, nothing is
+            # picked or opened.  No dirs in the mix: the no-roots
+            # bundle (display/act directly in the cwd).
+            dirs_nl=""
+            seeds_nl=""
+            for a in "$@"; do
+                if [ -d "$a" ]; then
+                    dirs_nl="$dirs_nl$a
+"
+                else
+                    seeds_nl="$seeds_nl$a
+"
+                fi
+            done
+            if [ -n "$dirs_nl" ]; then
+                case $- in
+                    *f*) was_f=1 ;;
+                    *)   was_f=0 ; set -f 2>/dev/null ;;
+                esac
+                oifs=$IFS
+                IFS='
+'
+                for dd in $dirs_nl; do
+                    if ap=$(cd -- "$dd" 2>/dev/null && pwd); then
+                        absdirs="$absdirs$ap
+"
+                    fi
+                done
+                set -- $absdirs
+                IFS=$oifs
+                _get_restore_f "$was_f"
+                export GOT_ENUM=1
+                for nm in $seeds_nl; do
+                    got "$nm" -- "$@"
+                done
+                unset GOT_ENUM
+                return 0
+            fi
             _get_mixed "$@"
             return $?
         fi

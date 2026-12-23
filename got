@@ -593,7 +593,51 @@ main() {
     #                           `got src release` locates the file
     #                           instead of flooding stdout
     #    File targets always grep the content part (the meaningful one).
-    # 5a. Pick-driven union search (GOT_PICK=1, set by the get()
+    # 5a. Enumeration (GOT_ENUM=1, the get() wrapper's name-first
+    #     flow): every DIR target contributes its text files to one
+    #     fzf FILTER pass per query — --filter needs no tty and prints
+    #     ALL fuzzy (partial, order-insensitive) matches; nothing is
+    #     picked or opened, the caller just prints.  A find fallback
+    #     (partial basename match) for fzf-less environments.
+    if [ -n "${GOT_ENUM:-}" ]; then
+        any_dir=0
+        dirs_list=""
+        i=0
+        for a in "$@"; do
+            i=$((i + 1))
+            case $a in --) continue ;; esac
+            is_query "$i" "$a" && continue
+            if [ -d "$a" ]; then
+                any_dir=1
+                dirs_list="$dirs_list $a"
+            fi
+        done
+        if [ $any_dir -eq 1 ]; then
+            j=0
+            for b in "$@"; do
+                j=$((j + 1))
+                case $b in --) continue ;; esac
+                is_query "$j" "$b" || continue
+                split_query "$b"
+                cand=""
+                for ad in $dirs_list; do
+                    cand="$cand$(grep -rIl -e '' --exclude-dir=.git -- "$ad" 2>/dev/null)
+"
+                done
+                printf 'got: fuzzy filename matches for %s under %s\n' \
+                    "$q_name" "$dirs_list" >&2
+                if command -v fzf >/dev/null 2>&1; then
+                    printf '%s' "$cand" | sort -u | fzf --filter="$q_name"
+                else
+                    for ad in $dirs_list; do
+                        find "$ad" -iname "*$q_name*"
+                    done
+                fi
+            done
+            return
+        fi
+    fi
+    # 5b. Pick-driven union search (GOT_PICK=1, set by the get()
     #     wrapper's dir+names flow): every DIR target contributes its
     #     text files to ONE incremental fzf search per query, seeded
     #     with the query — fzf itself does the live searching, binary
