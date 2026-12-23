@@ -637,13 +637,16 @@ main() {
             return
         fi
     fi
-    # 5b. Pick-driven union search (GOT_PICK=1, set by the get()
-    #     wrapper's dir+names flow): every DIR target contributes its
-    #     text files to ONE incremental fzf search per query, seeded
-    #     with the query — fzf itself does the live searching, binary
-    #     files never reach the list.  Picked paths are printed for
-    #     the caller (cd + look-around + stdout preview).
-    if pick_mode; then
+    # 5b. LOCATE mode (GOT_PICK=1, set by the get() wrapper's dir/name
+    #     flows): per query, the EXACT basename match across every dir
+    #     target first — a SOLE exact match auto-picks (the caller cds
+    #     + displays with zero keyboard input); multiple exact matches
+    #     pick via the interactive seeded fzf, or enumerate when
+    #     headless; NO exact match falls back to the fuzzy pass over
+    #     every text file (interactive refinement when a tty rides
+    #     along, the partial find listing when headless).  The exact
+    #     pass is position-independent and cheap (plain find).
+    if [ -n "${GOT_PICK:-}" ]; then
         any_dir=0
         dirs_list=""
         i=0
@@ -663,15 +666,49 @@ main() {
                 case $b in --) continue ;; esac
                 is_query "$j" "$b" || continue
                 split_query "$b"
+                q=$q_name
+                [ -z "$q" ] && continue
+                exact=""
+                for ad in $dirs_list; do
+                    exact="$exact$(find "$ad" -name "$q" 2>/dev/null)
+"
+                done
+                exact=$(printf '%s' "$exact" | sort -u | grep -v '^$')
+                # printf %s does NOT append the newline wc counts —
+                # one path would read as 0 lines; count CONTENT lines
+                n_exact=$(printf '%s\n' "$exact" | grep -c .)
+                if [ "$n_exact" -eq 1 ]; then
+                    printf '%s\n' "$exact"
+                    continue
+                fi
+                if [ "$n_exact" -gt 1 ]; then
+                    printf 'got: exact basename matches for %s under %s\n' \
+                        "$q" "$dirs_list" >&2
+                    if pick_mode; then
+                        pick=$(printf '%s\n' "$exact" | fzf --prompt='got> ' --query="$q")
+                        [ -n "$pick" ] && printf '%s\n' "$pick"
+                    else
+                        printf '%s\n' "$exact"
+                    fi
+                    continue
+                fi
                 cand=""
                 for ad in $dirs_list; do
                     cand="$cand$(grep -rIl -e '' --exclude-dir=.git -- "$ad" 2>/dev/null)
 "
                 done
-                printf 'got: incremental pick over the text files under %s (seeded: %s)\n' \
-                    "$dirs_list" "$q_name" >&2
-                pick=$(printf '%s' "$cand" | sort -u | fzf --prompt='got> ' --query="$q_name")
-                [ -n "$pick" ] && printf '%s\n' "$pick"
+                if pick_mode; then
+                    printf 'got: incremental pick over the text files under %s (seeded: %s)\n' \
+                        "$dirs_list" "$q" >&2
+                    pick=$(printf '%s\n' "$cand" | sort -u | fzf --prompt='got> ' --query="$q")
+                    [ -n "$pick" ] && printf '%s\n' "$pick"
+                else
+                    printf 'got: no exact match for %s — partial basename matches under %s:\n' \
+                        "$q" "$dirs_list" >&2
+                    for ad in $dirs_list; do
+                        find "$ad" -iname "*$q*" 2>/dev/null
+                    done
+                fi
             done
             return
         fi

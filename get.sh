@@ -40,67 +40,16 @@ get() {
             shift
             got "$@" -- "$f"
             return $?
-        elif [ $# -eq 1 ]; then
-            # one bare argument: a dir is entered and listed, anything
-            # else is got's raw display / PATH-resolve view
-            if [ -d "$1" ]; then
-                cd -- "$1" || return 1
-                got
-                return $?
-            fi
-            got "$@"
-            return $?
         elif [ -d "$1" ]; then
-            # DIR-FIRST: the quick locate — the remaining names go
-            # through one seeded incremental fzf each; the pick cds
-            # into the containing folder
             _get_mixed "$@"
             return $?
+        elif [ $# -eq 1 ]; then
+            got "$1"
+            return $?
         elif _get_prefixed "$@"; then
-            # action prefixes anywhere: the mixed-bag bundle
             _get_mixed "$@"
             return $?
         else
-            # NAME-FIRST (the first argument is not a local path):
-            # every later DIRECTORY argument is an enumeration root —
-            # all fuzzy filename matches are printed, nothing is
-            # picked or opened.  No dirs in the mix: the no-roots
-            # bundle (display/act directly in the cwd).
-            dirs_nl=""
-            seeds_nl=""
-            for a in "$@"; do
-                if [ -d "$a" ]; then
-                    dirs_nl="$dirs_nl$a
-"
-                else
-                    seeds_nl="$seeds_nl$a
-"
-                fi
-            done
-            if [ -n "$dirs_nl" ]; then
-                case $- in
-                    *f*) was_f=1 ;;
-                    *)   was_f=0 ; set -f 2>/dev/null ;;
-                esac
-                oifs=$IFS
-                IFS='
-'
-                for dd in $dirs_nl; do
-                    if ap=$(cd -- "$dd" 2>/dev/null && pwd); then
-                        absdirs="$absdirs$ap
-"
-                    fi
-                done
-                set -- $absdirs
-                IFS=$oifs
-                _get_restore_f "$was_f"
-                export GOT_ENUM=1
-                for nm in $seeds_nl; do
-                    got "$nm" -- "$@"
-                done
-                unset GOT_ENUM
-                return 0
-            fi
             _get_mixed "$@"
             return $?
         fi
@@ -278,8 +227,18 @@ _get_mixed() {
         nm=${entry#?}
         pick=$(got "$nm" -- "$@")
         case $pick in
-            ?*) found_nl="$found_nl$act$pick
-" ;;
+            ?*)
+                # MULTILINE got output (an ambiguous search printed
+                # its match list) is an ENUMERATION — printed to the
+                # operator, NOT one pick: cd-ing into `dirname` of
+                # several paths is meaningless.
+                if [ "$(printf '%s\n' "$pick" | grep -c .)" -gt 1 ]; then
+                    printf '%s\n' "$pick"
+                else
+                    found_nl="$found_nl$act$pick
+"
+                fi
+                ;;
         esac
     done
     unset GOT_PICK
